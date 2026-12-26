@@ -117,7 +117,26 @@ CONFIG_PMW3610=y
 # CONFIG_PMW3610_REPORT_INTERVAL_MIN=12
 # CONFIG_PMW3610_LOG_LEVEL_DBG=y
 # CONFIG_PMW3610_INIT_POWER_UP_EXTRA_DELAY_MS=300 // <--see Troubleshooting
+# CONFIG_PMW3610_INIT_RETRY_INTERVAL_MS=1000 // <-- retry init if the sensor was absent at boot (0 = off)
+# CONFIG_PMW3610_REINIT_ON_RESET=y // <-- re-configure the sensor after it was unplugged and plugged back in
+# CONFIG_PMW3610_REINIT_CHECK_INTERVAL_MS=1000
 ```
+
+## Hot-plug recovery (this fork)
+
+The sensor only keeps CPI and axis orientation (register 0x85) while it is powered. If the
+trackball module is unplugged and plugged back in with the keyboard on, it comes back with
+factory defaults and the cursor moves with the wrong speed and swapped/inverted axes until
+the keyboard is rebooted. This fork adds two things:
+
+- `CONFIG_PMW3610_INIT_RETRY_INTERVAL_MS` (default 1000): if the init sequence fails, for
+  example because the sensor was not connected at boot, it is retried from the power-up reset
+  every second instead of staying disabled until reboot.
+- `CONFIG_PMW3610_REINIT_ON_RESET` (default y): while the ball moves, at most once per
+  `CONFIG_PMW3610_REINIT_CHECK_INTERVAL_MS`, the driver reads back the rate/downshift
+  registers (0x1B..0x20) it wrote at init. If they no longer match, the sensor was
+  power-cycled and the whole init sequence is run again, restoring CPI and orientation.
+  If the registers keep mismatching right after a re-init, the check disables itself.
 
 ## Troubleshooting
 

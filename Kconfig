@@ -35,6 +35,33 @@ config PMW3610_INIT_POWER_UP_EXTRA_DELAY_MS
     Default minimum init power up delay is 10ms.
     Use this config to postpone init power up sequence if needs longer bootup time.
 
+config PMW3610_INIT_RETRY_INTERVAL_MS
+  int "Retry interval when sensor init fails (ms, 0 = give up)"
+  default 1000
+  help
+    If a step of the init sequence fails (for example the sensor is unplugged
+    or not powered at boot), start the sequence again after this many
+    milliseconds instead of leaving the sensor disabled until reboot.
+    Set to 0 to keep the original behaviour (no retry).
+
+config PMW3610_REINIT_ON_RESET
+  bool "Re-initialize the sensor when it loses its configuration"
+  default y
+  help
+    While the ball is moving, periodically read back the rate/downshift
+    registers written at init. If they no longer match, the sensor was
+    power-cycled (unplugged and plugged back in) and came back with factory
+    defaults: CPI and axis orientation are wrong until it is configured
+    again. Run the whole init sequence again automatically in that case.
+
+config PMW3610_REINIT_CHECK_INTERVAL_MS
+  int "Minimum interval between configuration checks (ms)"
+  depends on PMW3610_REINIT_ON_RESET
+  default 1000
+  help
+    The check reads six registers over SPI, so it is rate-limited to at most
+    once per this interval, and only runs when motion is reported.
+
 config PMW3610_REPORT_INTERVAL_MIN
 	int "PMW3610's default minimum report rate"
 	default 0

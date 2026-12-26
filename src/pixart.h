@@ -28,6 +28,15 @@ struct pixart_data {
 
     bool                         ready; // whether init is finished successfully
     int                          err; // error code during async init
+
+    /* Re-init on sensor power loss: shadow copy of the rate/downshift registers
+     * (0x1B..0x20) written during init. If the sensor is unplugged and plugged
+     * back in while the keyboard is on, it comes back with factory defaults and
+     * these no longer match, so the driver re-runs the init sequence. */
+    uint8_t                      cfg_shadow[6];
+    bool                         cfg_shadow_valid;
+    int64_t                      cfg_last_check;
+    uint8_t                      cfg_mismatch_streak;
 };
 
 // device config data structure

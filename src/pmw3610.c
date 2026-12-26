@@ -56,6 +56,21 @@ static int (*const async_init_fn[ASYNC_INIT_STEP_COUNT])(const struct device *de
     [ASYNC_INIT_STEP_CONFIGURE] = pmw3610_async_init_configure,
 };
 
+/* Registers mirrored in pixart_data.cfg_shadow (contiguous: 0x1B..0x20).
+ * They are written with non-default values during init and are readable,
+ * unlike RES_STEP (0x85), so they tell us whether the sensor still holds
+ * the configuration we gave it. */
+#define PMW3610_SHADOW_FIRST_REG PMW3610_REG_RUN_DOWNSHIFT
+#define PMW3610_SHADOW_LAST_REG  PMW3610_REG_REST3_RATE
+BUILD_ASSERT(PMW3610_SHADOW_LAST_REG - PMW3610_SHADOW_FIRST_REG + 1 == 6, "cfg_shadow size");
+
+static void pmw3610_shadow_store(const struct device *dev, uint8_t reg, uint8_t value) {
+    struct pixart_data *data = dev->data;
+    if (reg >= PMW3610_SHADOW_FIRST_REG && reg <= PMW3610_SHADOW_LAST_REG) {
+        data->cfg_shadow[reg - PMW3610_SHADOW_FIRST_REG] = value;
+    }
+}
+
 //////// Function definitions //////////
 
 static int pmw3610_read(const struct device *dev, uint8_t addr, uint8_t *value, uint8_t len) {
@@ -186,6 +201,8 @@ static int pmw3610_set_sample_time(const struct device *dev, uint8_t reg_addr, u
     int err = pmw3610_write(dev, reg_addr, value);
     if (err) {
         LOG_ERR("Failed to change sample time");
+    } else {
+        pmw3610_shadow_store(dev, reg_addr, value);
     }
 
     return err;
@@ -246,6 +263,8 @@ static int pmw3610_set_downshift_time(const struct device *dev, uint8_t reg_addr
     int err = pmw3610_write(dev, reg_addr, value);
     if (err) {
         LOG_ERR("Failed to change downshift time");
+    } else {
+        pmw3610_shadow_store(dev, reg_addr, value);
     }
 
     return err;
@@ -396,6 +415,11 @@ static int pmw3610_async_init_configure(const struct device *dev) {
         return err;
     }
 
+    struct pixart_data *data = dev->data;
+    data->cfg_shadow_valid = true;
+    data->cfg_last_check = k_uptime_get();
+    // cfg_mismatch_streak is deliberately kept: it only resets on a successful check
+
     return 0;
 }
 
@@ -409,6 +433,13 @@ static void pmw3610_async_init(struct k_work *work) {
     data->err = async_init_fn[data->async_init_step](dev);
     if (data->err) {
         LOG_ERR("PMW3610 initialization failed in step %d", data->async_init_step);
+#if CONFIG_PMW3610_INIT_RETRY_INTERVAL_MS > 0
+        // Sensor absent or not powered yet (e.g. trackball unplugged at boot):
+        // start over from the power-up reset after a while instead of giving up.
+        LOG_WRN("PMW3610 retrying init in %d ms", CONFIG_PMW3610_INIT_RETRY_INTERVAL_MS);
+        data->async_init_step = ASYNC_INIT_STEP_POWER_UP;
+        k_work_schedule(&data->init_work, K_MSEC(CONFIG_PMW3610_INIT_RETRY_INTERVAL_MS));
+#endif
     } else {
         data->async_init_step++;
 
@@ -421,6 +452,61 @@ static void pmw3610_async_init(struct k_work *work) {
         }
     }
 }
+
+#if IS_ENABLED(CONFIG_PMW3610_REINIT_ON_RESET)
+/* Run the whole init sequence again (power-up reset, self test, configure).
+ * Called from the system work queue, like the init itself, so the two never overlap. */
+static void pmw3610_schedule_reinit(const struct device *dev) {
+    struct pixart_data *data = dev->data;
+    data->ready = false;
+    data->cfg_shadow_valid = false;
+    data->async_init_step = ASYNC_INIT_STEP_POWER_UP;
+    k_work_schedule(&data->init_work, K_MSEC(async_init_delay[ASYNC_INIT_STEP_POWER_UP]));
+}
+
+/* Returns true when the sensor no longer holds the configuration written at init,
+ * which happens when it lost power (unplugged and plugged back in) after boot.
+ * Rate-limited; the reads only happen while the ball is moving. */
+static bool pmw3610_config_lost(const struct device *dev) {
+    struct pixart_data *data = dev->data;
+
+    if (!data->cfg_shadow_valid) {
+        return false;
+    }
+
+    int64_t now = k_uptime_get();
+    if (now - data->cfg_last_check < CONFIG_PMW3610_REINIT_CHECK_INTERVAL_MS) {
+        return false;
+    }
+    data->cfg_last_check = now;
+
+    for (uint8_t i = 0; i < ARRAY_SIZE(data->cfg_shadow); i++) {
+        uint8_t expected = data->cfg_shadow[i];
+        if (expected == 0) {
+            continue; // the sensor rounds 0 up to 1, so a 0 can't be compared
+        }
+        uint8_t value;
+        if (pmw3610_read_reg(dev, PMW3610_SHADOW_FIRST_REG + i, &value)) {
+            return false; // SPI error: leave it to the next check
+        }
+        if (value != expected) {
+            LOG_WRN("PMW3610 reg 0x%02x is 0x%02x, expected 0x%02x: sensor was reset",
+                    PMW3610_SHADOW_FIRST_REG + i, value, expected);
+            if (++data->cfg_mismatch_streak >= 2) {
+                // Re-init did not make the registers read back as written; stop
+                // checking rather than re-initializing forever.
+                LOG_ERR("PMW3610 config check keeps failing, disabling re-init check");
+                data->cfg_shadow_valid = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    data->cfg_mismatch_streak = 0;
+    return false;
+}
+#endif
 
 static int pmw3610_report_data(const struct device *dev) {
     struct pixart_data *data = dev->data;
@@ -446,6 +532,14 @@ static int pmw3610_report_data(const struct device *dev) {
         return err;
     }
     // LOG_HEXDUMP_DBG(buf, PMW3610_BURST_SIZE, "buf");
+
+#if IS_ENABLED(CONFIG_PMW3610_REINIT_ON_RESET)
+    if (pmw3610_config_lost(dev)) {
+        LOG_WRN("PMW3610 re-initializing after sensor power loss");
+        pmw3610_schedule_reinit(dev);
+        return -EAGAIN;
+    }
+#endif
 
 // 12-bit two's complement value to int16_t
 // adapted from https://stackoverflow.com/questions/70802306/convert-a-12-bit-signed-number-in-c
@@ -523,7 +617,11 @@ static void pmw3610_work_callback(struct k_work *work) {
     struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, trigger_work);
     const struct device *dev = data->dev;
     pmw3610_report_data(dev);
-    pmw3610_set_interrupt(dev, true);
+    // While a re-init is in progress the init sequence enables the interrupt
+    // itself once the sensor is configured again.
+    if (data->ready) {
+        pmw3610_set_interrupt(dev, true);
+    }
 }
 
 static int pmw3610_init_irq(const struct device *dev) {
