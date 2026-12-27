@@ -365,6 +365,7 @@ static int pmw3610_async_init_check_ob1(const struct device *dev) {
 static int pmw3610_async_init_configure(const struct device *dev) {
     int err = 0;
     const struct pixart_config *config = dev->config;
+    struct pixart_data *data = dev->data;
 
     // clear motion registers first (required in datasheet)
     for (uint8_t reg = 0x02; (reg <= 0x05) && !err; reg++) {
@@ -415,10 +416,30 @@ static int pmw3610_async_init_configure(const struct device *dev) {
         return err;
     }
 
-    struct pixart_data *data = dev->data;
+#if IS_ENABLED(CONFIG_PMW3610_REINIT_ON_RESET)
+    /* Read the configuration back. A flaky contact while the module is being
+     * plugged in can drop a write; a sensor that does not hold what we wrote
+     * is not ready, and init is retried after PMW3610_INIT_RETRY_INTERVAL_MS. */
+    for (uint8_t i = 0; i < ARRAY_SIZE(data->cfg_shadow); i++) {
+        uint8_t expected = data->cfg_shadow[i];
+        if (expected == 0) {
+            continue;
+        }
+        uint8_t value;
+        err = pmw3610_read_reg(dev, PMW3610_SHADOW_FIRST_REG + i, &value);
+        if (!err && value != expected) {
+            LOG_ERR("PMW3610 reg 0x%02x reads 0x%02x right after writing 0x%02x",
+                    PMW3610_SHADOW_FIRST_REG + i, value, expected);
+            err = -EIO;
+        }
+        if (err) {
+            return err;
+        }
+    }
     data->cfg_shadow_valid = true;
     data->cfg_last_check = k_uptime_get();
-    // cfg_mismatch_streak is deliberately kept: it only resets on a successful check
+    // cfg_mismatch_streak is kept on purpose: it only resets once a later check passes
+#endif
 
     return 0;
 }
@@ -475,7 +496,12 @@ static bool pmw3610_config_lost(const struct device *dev) {
     }
 
     int64_t now = k_uptime_get();
-    if (now - data->cfg_last_check < CONFIG_PMW3610_REINIT_CHECK_INTERVAL_MS) {
+    /* After repeated re-inits (e.g. a flaky contact while the module is being
+     * plugged in) check less often, but never stop checking: the next
+     * unplug/replug must still be caught. */
+    int64_t interval = (int64_t)CONFIG_PMW3610_REINIT_CHECK_INTERVAL_MS
+                       << MIN(data->cfg_mismatch_streak, 5);
+    if (now - data->cfg_last_check < interval) {
         return false;
     }
     data->cfg_last_check = now;
@@ -492,12 +518,8 @@ static bool pmw3610_config_lost(const struct device *dev) {
         if (value != expected) {
             LOG_WRN("PMW3610 reg 0x%02x is 0x%02x, expected 0x%02x: sensor was reset",
                     PMW3610_SHADOW_FIRST_REG + i, value, expected);
-            if (++data->cfg_mismatch_streak >= 2) {
-                // Re-init did not make the registers read back as written; stop
-                // checking rather than re-initializing forever.
-                LOG_ERR("PMW3610 config check keeps failing, disabling re-init check");
-                data->cfg_shadow_valid = false;
-                return false;
+            if (data->cfg_mismatch_streak < UINT8_MAX) {
+                data->cfg_mismatch_streak++;
             }
             return true;
         }

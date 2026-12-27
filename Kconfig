@@ -61,6 +61,9 @@ config PMW3610_REINIT_CHECK_INTERVAL_MS
   help
     The check reads six registers over SPI, so it is rate-limited to at most
     once per this interval, and only runs when motion is reported.
+    After each re-initialization that is followed by another mismatch the
+    interval doubles (up to 32x) and goes back to this value once a check
+    passes; the check is never switched off.
 
 config PMW3610_REPORT_INTERVAL_MIN
 	int "PMW3610's default minimum report rate"

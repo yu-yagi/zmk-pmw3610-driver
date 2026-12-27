@@ -136,7 +136,10 @@ the keyboard is rebooted. This fork adds two things:
   `CONFIG_PMW3610_REINIT_CHECK_INTERVAL_MS`, the driver reads back the rate/downshift
   registers (0x1B..0x20) it wrote at init. If they no longer match, the sensor was
   power-cycled and the whole init sequence is run again, restoring CPI and orientation.
-  If the registers keep mismatching right after a re-init, the check disables itself.
+  At the end of every init the registers are read back, and the init counts as failed
+  (and is retried) if they do not hold what was written, which catches a bouncing
+  contact while the module is being plugged in. If mismatches repeat, the check backs
+  off (interval doubles, up to 32x) but it is never switched off.
 
 ## Troubleshooting
 
